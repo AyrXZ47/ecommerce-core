@@ -23,6 +23,58 @@ pub fn absolute_media_url(state: &AppState, url: &str) -> String {
     }
 }
 
+/// Valida una URL de webhook definida por una tienda: solo https pública y sin
+/// hosts internos/loopback/link-local (evita SSRF).
+pub fn validate_webhook_url(raw: &str) -> AppResult<()> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|_| crate::error::AppError::InvalidData("La URL del webhook no es válida.".to_string()))?;
+    if url.scheme() != "https" {
+        return Err(crate::error::AppError::InvalidData(
+            "La URL del webhook debe usar https://.".to_string(),
+        ));
+    }
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(crate::error::AppError::InvalidData(
+            "La URL del webhook no puede incluir credenciales ni host vacío.".to_string(),
+        ));
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".localhost")
+        || !host.contains('.')
+    {
+        return Err(crate::error::AppError::InvalidData(
+            "La URL del webhook debe apuntar a un dominio público.".to_string(),
+        ));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if blocked {
+            return Err(crate::error::AppError::InvalidData(
+                "La URL del webhook apunta a una dirección no permitida.".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn share_text(_store: &Store, product: &Product, product_url: &str) -> String {
     let price = format_mxn(product.price_cents);
     let description = product
@@ -241,6 +293,9 @@ async fn share_webhook(state: &AppState, store: &Store, product: &Product, url: 
             Some("Webhook no configurado (Ajustes o SOCIAL_WEBHOOK_URL); puedes conectar Make, Zapier o n8n.".to_string()),
         );
     }
+    if let Err(err) = validate_webhook_url(&target) {
+        return post_doc(state, store, product, "webhook", "skipped", None, Some(err.message()));
+    }
     let payload = serde_json::json!({
         "event": "product.published",
         "store": { "slug": store.slug, "name": store.name },
@@ -264,7 +319,11 @@ async fn share_webhook(state: &AppState, store: &Store, product: &Product, url: 
         Err(e) => return post_doc(state, store, product, "webhook", "failed", None, Some(e.to_string())),
     };
     let mut request = client.post(&target).json(&payload);
-    if !state.config.social_webhook_secret.is_empty() {
+    // El secreto global solo se manda al webhook configurado por entorno, nunca
+    // a una URL arbitraria definida por una tienda (evita fuga del secreto).
+    let trusted_env_webhook = !state.config.social_webhook_url.is_empty()
+        && target.trim_end_matches('/') == state.config.social_webhook_url.trim_end_matches('/');
+    if trusted_env_webhook && !state.config.social_webhook_secret.is_empty() {
         request = request.header("X-Webhook-Secret", &state.config.social_webhook_secret);
     }
     match request.send().await {

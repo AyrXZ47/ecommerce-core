@@ -23,6 +23,7 @@ pub struct AppState {
     pub db: Database,
     pub config: Arc<Config>,
     pub login_limiter: auth::LoginLimiter,
+    pub action_limiter: auth::ActionLimiter,
 }
 
 impl AppState {
@@ -31,6 +32,7 @@ impl AppState {
             db,
             config: Arc::new(config),
             login_limiter: auth::LoginLimiter::new(),
+            action_limiter: auth::ActionLimiter::new(),
         }
     }
 }

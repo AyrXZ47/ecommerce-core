@@ -1,0 +1,10 @@
+pub mod categories;
+pub mod dashboard;
+pub mod discounts;
+pub mod login;
+pub mod orders;
+pub mod outbox;
+pub mod password;
+pub mod products;
+pub mod settings;
+pub mod social;

@@ -80,8 +80,38 @@ pub fn cookie_session(token: &str, max_age_secs: i64, secure: bool) -> String {
     )
 }
 
-pub fn clear_cookie() -> String {
-    format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+pub fn clear_cookie(secure: bool) -> String {
+    let secure_flag = if secure { "; Secure" } else { "" };
+    format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}")
+}
+
+/// Comparación de tokens en tiempo constante (misma longitud + XOR acumulado).
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Clave simple de cliente para límites en memoria (detrás de proxy usa X-Forwarded-For).
+pub fn client_key(headers: &HeaderMap) -> String {
+    if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = v.split(',').next().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return first.chars().take(64).collect();
+        }
+    }
+    if let Some(v) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let v = v.trim();
+        if !v.is_empty() {
+            return v.chars().take(64).collect();
+        }
+    }
+    "local".to_string()
 }
 
 pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -251,6 +281,9 @@ impl LoginLimiter {
 
     pub fn record_failure(&self, email: &str) {
         let mut map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 2000 {
+            map.retain(|_, (_, first)| first.elapsed() < Duration::from_secs(300));
+        }
         let entry = map.entry(email.to_string()).or_insert((0, Instant::now()));
         if entry.1.elapsed() >= Duration::from_secs(300) {
             *entry = (1, Instant::now());
@@ -262,5 +295,34 @@ impl LoginLimiter {
     pub fn clear(&self, email: &str) {
         let mut map = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(email);
+    }
+}
+
+
+/// Límite simple por clave y ventana para rutas públicas (memoria del proceso).
+#[derive(Clone, Default)]
+pub struct ActionLimiter {
+    hits: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+}
+
+impl ActionLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Devuelve `true` si la acción está permitida en esta ventana.
+    pub fn allow(&self, key: &str, max: u32, window_secs: u64) -> bool {
+        let mut map = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 5000 {
+            map.retain(|_, (_, first)| first.elapsed() < Duration::from_secs(window_secs.max(600)));
+        }
+        let entry = map.entry(key.to_string()).or_insert((0, Instant::now()));
+        if entry.1.elapsed() >= Duration::from_secs(window_secs) {
+            *entry = (1, Instant::now());
+            true
+        } else {
+            entry.0 += 1;
+            entry.0 <= max
+        }
     }
 }

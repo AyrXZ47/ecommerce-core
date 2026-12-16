@@ -92,7 +92,16 @@ pub async fn stripe_webhook(
                     .await
                     {
                         Ok(_) => {}
-                        Err(err) => eprintln!("[stripe] completed para {order_id}: {err}"),
+                        Err(AppError::Conflict(_)) => {
+                            orders::mark_late_payment(
+                                &state,
+                                &order_id,
+                                session_id.as_deref(),
+                                payment_intent.as_deref(),
+                            )
+                            .await?;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -108,7 +117,16 @@ pub async fn stripe_webhook(
                 .await
                 {
                     Ok(_) => {}
-                    Err(err) => eprintln!("[stripe] async_payment_succeeded para {order_id}: {err}"),
+                    Err(AppError::Conflict(_)) => {
+                        orders::mark_late_payment(
+                            &state,
+                            &order_id,
+                            session_id.as_deref(),
+                            payment_intent.as_deref(),
+                        )
+                        .await?;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
         }
@@ -122,7 +140,8 @@ pub async fn stripe_webhook(
                     .map_err(db_error)?
                 {
                     if order.status == orders::PENDING_PAYMENT {
-                        let _ = orders::cancel_order(&state, &order, Some("failed"), true).await;
+                        orders::cancel_order(&state, &order, Some("failed"), &[orders::PENDING_PAYMENT])
+                            .await?;
                     }
                 }
             }

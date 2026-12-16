@@ -309,3 +309,26 @@ pub async fn send_shipping_notification(state: &AppState, store: &Store, order: 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formato_mxn_con_miles_y_centavos() {
+        assert_eq!(format_mxn(0), "$0.00");
+        assert_eq!(format_mxn(189900), "$1,899.00");
+        assert_eq!(format_mxn(123456789), "$1,234,567.89");
+        assert_eq!(format_mxn(-500), "-$5.00");
+    }
+
+    #[test]
+    fn escapa_html_de_usuario() {
+        let escaped = escape_html("<script>alert('x')</script> & \"hola\"");
+        assert!(!escaped.contains('<'));
+        assert!(escaped.contains("&lt;script&gt;"));
+        assert!(escaped.contains("&#39;"));
+        assert!(escaped.contains("&quot;"));
+        assert!(escaped.contains("&amp;"));
+    }
+}

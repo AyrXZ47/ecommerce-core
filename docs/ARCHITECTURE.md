@@ -67,9 +67,16 @@ contrato HTTP (`docs/API.md`) que consume el frontend de cada cliente.
   (el MVP no llama a la API de refunds).
 - **Payments está aislado** en `services/payments.rs`; para añadir Mercado Pago,
   Conekta o Clip basta implementar el adaptador que devuelva `redirect_url`.
-- **Reserva de stock al crear el pedido** evita sobreventa; los pedidos Stripe
-  expiran por webhook a las 24 h por defecto. Un pedido sandbox pendiente se
-  libera cancelándolo desde el panel.
+- **Reserva de stock al crear el pedido** evita sobreventa. Cada pedido guarda
+  `expires_at` (60 min por defecto, configurable con `ORDER_RESERVATION_MINUTES`);
+  al vencerse se libera stock de forma perezosa al consultar/crear pedidos, y
+  Stripe recibe el mismo `expires_at`. La cancelación es atómica
+  (`find_one_and_update` condicional), así que devuelve stock una sola vez
+  aunque el admin y el webhook cancelen a la vez. Un pago tardío sobre un
+  pedido ya cancelado se registra como `payment.status=paid` con nota admin y
+  aviso al dueño, sin devolver stock dos veces.
+- **Límites en memoria** por IP/cliente en login, checkout, seguimiento,
+  newsletter, descuentos y pago sandbox; además de límite por correo en login.
 - **Correos**: si `RESEND_API_KEY` está vacío, cada correo queda en el outbox
   como `skipped` para revisar plantilla y destinatario en modo demo. No hay
   reintento automático todavía.

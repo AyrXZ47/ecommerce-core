@@ -7,6 +7,7 @@ use axum::Json;
 use base64::Engine;
 use futures::TryStreamExt;
 use mongodb::bson::doc;
+use mongodb::options::ReturnDocument;
 use serde::Deserialize;
 
 use crate::auth::{self, AdminSession};
@@ -101,6 +102,15 @@ fn clean_opt(value: Option<&String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn clean_limited(value: &str, max: usize) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(max).collect())
+    }
+}
+
 // ---------- Auth ----------
 
 pub async fn login(
@@ -109,6 +119,10 @@ pub async fn login(
     Json(input): Json<LoginInput>,
 ) -> AppResult<Response> {
     let email = auth::normalize_email(&input.email)?;
+    let ip_key = format!("login:{}", auth::client_key(&headers));
+    if !state.action_limiter.allow(&ip_key, 30, 300) {
+        return Err(AppError::TooManyRequests);
+    }
     if state.login_limiter.is_blocked(&email) {
         return Err(AppError::TooManyRequests);
     }
@@ -134,7 +148,6 @@ pub async fn login(
         state.config.session_max_age_secs(),
         state.config.secure_cookies(),
     );
-    let _ = headers;
     let body = serde_json::json!({
         "admin": AdminView::from(&admin),
         "store": store,
@@ -148,15 +161,17 @@ pub async fn login(
 
 pub async fn logout(
     State(state): State<AppState>,
-    session: AdminSession,
+    headers: HeaderMap,
 ) -> Response {
-    let _ = state
-        .db
-        .collection::<Session>(db::SESSIONS)
-        .delete_one(doc! { "id": &session.session_id })
-        .await;
+    if let Some(token) = auth::cookie_value(&headers, auth::COOKIE_NAME) {
+        let _ = state
+            .db
+            .collection::<Session>(db::SESSIONS)
+            .delete_one(doc! { "token": &token })
+            .await;
+    }
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
-    if let Ok(value) = HeaderValue::from_str(&auth::clear_cookie()) {
+    if let Ok(value) = HeaderValue::from_str(&auth::clear_cookie(state.config.secure_cookies())) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     response
@@ -209,6 +224,13 @@ pub async fn change_password(
         )
         .await
         .map_err(db_error)?;
+    // Invalida cualquier otra sesión viva del admin; conserva la actual.
+    state
+        .db
+        .collection::<Session>(db::SESSIONS)
+        .delete_many(doc! { "admin_id": &session.admin_id, "id": { "$ne": &session.session_id } })
+        .await
+        .map_err(db_error)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -218,6 +240,7 @@ pub async fn dashboard(
     State(state): State<AppState>,
     session: AdminSession,
 ) -> AppResult<Json<Dashboard>> {
+    orders::expire_stale_orders(&state, &session.store_id).await?;
     let all_orders: Vec<Order> = state
         .db
         .collection::<Order>(db::ORDERS)
@@ -407,8 +430,8 @@ async fn build_product(
             return Err(AppError::InvalidData("El stock de una variante no es válido.".to_string()));
         }
         if let Some(price) = raw.price_cents {
-            if price <= 0 {
-                return Err(AppError::InvalidData("El precio de una variante debe ser mayor a cero.".to_string()));
+            if price <= 0 || price > 100_000_000 {
+                return Err(AppError::InvalidData("El precio de una variante debe ser mayor a cero y razonable.".to_string()));
             }
         }
         let mut vid = normalize_slug(if raw.id.trim().is_empty() { &vname } else { &raw.id });
@@ -590,12 +613,20 @@ pub async fn update_product(
         .map_err(db_error)?
         .ok_or(AppError::NotFound)?;
     let product = build_product(&state, &session.store_id, input, Some(&existing)).await?;
-    state
+    let result = state
         .db
         .collection::<Product>(db::PRODUCTS)
-        .replace_one(doc! { "id": &id, "store_id": &session.store_id }, &product)
+        .replace_one(
+            doc! { "id": &id, "store_id": &session.store_id, "stock": existing.stock },
+            &product,
+        )
         .await
         .map_err(db_error)?;
+    if result.matched_count == 0 {
+        return Err(AppError::Conflict(
+            "El producto cambió mientras lo editabas (por ejemplo, una venta ajustó el stock). Recarga e intenta de nuevo.".to_string(),
+        ));
+    }
     let store = store_for(&state, &session).await?;
     maybe_auto_share(&state, &store, &product, Some(&existing.status)).await;
     Ok(Json(product))
@@ -642,7 +673,14 @@ pub async fn publish_product(
     state
         .db
         .collection::<Product>(db::PRODUCTS)
-        .replace_one(doc! { "id": &id, "store_id": &session.store_id }, &updated)
+        .update_one(
+            doc! { "id": &id, "store_id": &session.store_id },
+            doc! { "$set": {
+                "status": "active",
+                "published_at": &updated.published_at,
+                "updated_at": &updated.updated_at,
+            } },
+        )
         .await
         .map_err(db_error)?;
     let store = store_for(&state, &session).await?;
@@ -941,6 +979,7 @@ pub async fn list_orders(
     session: AdminSession,
     Query(query): Query<AdminListQuery>,
 ) -> AppResult<Json<ListResponse<Order>>> {
+    orders::expire_stale_orders(&state, &session.store_id).await?;
     let mut items: Vec<Order> = state
         .db
         .collection::<Order>(db::ORDERS)
@@ -986,9 +1025,8 @@ pub async fn patch_order(
     Path(id): Path<String>,
     Json(input): Json<OrderPatchInput>,
 ) -> AppResult<Json<Order>> {
-    let mut order = state
-        .db
-        .collection::<Order>(db::ORDERS)
+    let coll = state.db.collection::<Order>(db::ORDERS);
+    let mut order = coll
         .find_one(doc! { "id": &id, "store_id": &session.store_id })
         .await
         .map_err(db_error)?
@@ -1009,56 +1047,85 @@ pub async fn patch_order(
             ));
         }
         if status == orders::CANCELLED && old_status != orders::CANCELLED {
-            order = orders::cancel_order(&state, &order, None, true).await?;
+            order = orders::cancel_order(
+                &state,
+                &order,
+                None,
+                &[
+                    orders::PENDING_PAYMENT,
+                    orders::PAID,
+                    orders::PROCESSING,
+                    orders::SHIPPED,
+                    orders::DELIVERED,
+                ],
+            )
+            .await?;
         } else if status == orders::PAID && old_status == orders::PENDING_PAYMENT {
             order = orders::mark_order_paid(&state, &order.id, None, None).await?;
-        } else {
-            order.status = status.to_string();
+        } else if status != old_status {
+            let now = db::now_iso();
+            let mut set_doc = doc! { "status": status, "updated_at": &now };
+            if status == orders::SHIPPED && old_status != orders::SHIPPED {
+                set_doc.insert("fulfillment.shipped_at", &now);
+            }
+            if status == orders::DELIVERED && old_status != orders::DELIVERED {
+                set_doc.insert("fulfillment.delivered_at", &now);
+            }
+            let updated = coll
+                .find_one_and_update(
+                    doc! { "id": &id, "store_id": &session.store_id, "status": &old_status },
+                    doc! { "$set": set_doc },
+                )
+                .return_document(ReturnDocument::After)
+                .await
+                .map_err(db_error)?;
+            let Some(updated) = updated else {
+                return Err(AppError::Conflict(
+                    "El pedido cambió de estado; recarga e intenta de nuevo.".to_string(),
+                ));
+            };
+            order = updated;
         }
     }
+
+    // Solo se actualizan los campos editados por el admin: nunca se reemplaza el
+    // documento completo para no pisar pagos/stock concurrentes.
+    let mut set_doc = doc! {};
     if let Some(note) = input.admin_note {
-        let trimmed = note.trim().to_string();
-        order.admin_note = if trimmed.is_empty() { None } else { Some(trimmed) };
+        set_doc.insert("admin_note", clean_limited(&note, 2000));
     }
     if let Some(patch) = input.fulfillment {
         if let Some(v) = patch.carrier {
-            order.fulfillment.carrier = clean_opt(Some(&v));
+            set_doc.insert("fulfillment.carrier", clean_limited(&v, 120));
         }
         if let Some(v) = patch.tracking_number {
-            order.fulfillment.tracking_number = clean_opt(Some(&v));
+            set_doc.insert("fulfillment.tracking_number", clean_limited(&v, 120));
         }
         if let Some(v) = patch.tracking_url {
-            order.fulfillment.tracking_url = clean_opt(Some(&v));
+            set_doc.insert("fulfillment.tracking_url", clean_limited(&v, 500));
         }
         if let Some(v) = patch.tracking_note {
-            order.fulfillment.tracking_note = clean_opt(Some(&v));
+            set_doc.insert("fulfillment.tracking_note", clean_limited(&v, 500));
         }
     }
-    let now = db::now_iso();
-    if let Some(status) = new_status.as_deref() {
-        if status == orders::SHIPPED && old_status != orders::SHIPPED && order.status == orders::SHIPPED {
-            order.fulfillment.shipped_at = Some(now.clone());
-        }
-        if status == orders::DELIVERED && old_status != orders::DELIVERED {
-            order.fulfillment.delivered_at = Some(now.clone());
+    if !set_doc.is_empty() {
+        set_doc.insert("updated_at", db::now_iso());
+        if let Some(updated) = coll
+            .find_one_and_update(
+                doc! { "id": &id, "store_id": &session.store_id },
+                doc! { "$set": set_doc },
+            )
+            .return_document(ReturnDocument::After)
+            .await
+            .map_err(db_error)?
+        {
+            order = updated;
         }
     }
-    order.updated_at = now;
-    state
-        .db
-        .collection::<Order>(db::ORDERS)
-        .replace_one(doc! { "id": &id, "store_id": &session.store_id }, &order)
-        .await
-        .map_err(db_error)?;
-    if let Some(status) = new_status.as_deref() {
-        if status == orders::SHIPPED && old_status != orders::SHIPPED {
-            let store = load_store(&state, &session.store_id).await?;
-            if let Err(err) = email::send_shipping_notification(&state, &store, &order).await {
-                eprintln!("[email] no se pudo avisar envío: {err}");
-            }
-        }
-        if status == orders::PAID && old_status == orders::PENDING_PAYMENT {
-            // mark_order_paid ya envió correos; nada extra.
+    if order.status == orders::SHIPPED && old_status != orders::SHIPPED {
+        let store = load_store(&state, &session.store_id).await?;
+        if let Err(err) = email::send_shipping_notification(&state, &store, &order).await {
+            eprintln!("[email] no se pudo avisar envío: {err}");
         }
     }
     Ok(Json(order))
@@ -1194,26 +1261,28 @@ pub async fn update_discount(
     if discount_code_dup(&state, &session.store_id, &code, Some(&id)).await? {
         return Err(AppError::Conflict("Ya existe un descuento con ese código.".to_string()));
     }
-    let updated = Discount {
-        id: existing.id,
-        store_id: existing.store_id,
-        code,
-        kind: input.kind.trim().to_lowercase(),
-        value: input.value,
-        min_subtotal_cents: input.min_subtotal_cents,
-        active: input.active.unwrap_or(existing.active),
-        expires_at,
-        usage_limit: input.usage_limit,
-        used_count: existing.used_count,
-        created_at: existing.created_at,
-        updated_at: db::now_iso(),
+    let now = db::now_iso();
+    let set_doc = doc! {
+        "code": &code,
+        "kind": input.kind.trim().to_lowercase(),
+        "value": input.value,
+        "min_subtotal_cents": input.min_subtotal_cents,
+        "active": input.active.unwrap_or(existing.active),
+        "expires_at": &expires_at,
+        "usage_limit": input.usage_limit,
+        "updated_at": &now,
     };
-    state
+    let updated = state
         .db
         .collection::<Discount>(db::DISCOUNTS)
-        .replace_one(doc! { "id": &id, "store_id": &session.store_id }, &updated)
+        .find_one_and_update(
+            doc! { "id": &id, "store_id": &session.store_id },
+            doc! { "$set": set_doc },
+        )
+        .return_document(ReturnDocument::After)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .ok_or(AppError::NotFound)?;
     Ok(Json(updated))
 }
 
@@ -1328,7 +1397,26 @@ pub async fn put_settings(
     if let Some(v) = input.policies {
         store.policies = v;
     }
-    if let Some(v) = input.social_settings {
+    if let Some(mut v) = input.social_settings {
+        if let Some(url) = v
+            .webhook_url
+            .as_deref()
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+        {
+            social::validate_webhook_url(url)?;
+            v.webhook_url = Some(url.to_string());
+        } else {
+            v.webhook_url = None;
+        }
+        v.facebook_page_id = v
+            .facebook_page_id
+            .as_deref()
+            .and_then(|s| clean_limited(s, 80));
+        v.instagram_business_id = v
+            .instagram_business_id
+            .as_deref()
+            .and_then(|s| clean_limited(s, 80));
         store.social_settings = v;
     }
     store.updated_at = db::now_iso();

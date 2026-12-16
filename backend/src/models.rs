@@ -469,6 +469,8 @@ pub struct Order {
     #[serde(default)]
     pub paid_at: Option<String>,
     #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
     pub stock_reserved: bool,
     #[serde(default)]
     pub stock_restored: bool,

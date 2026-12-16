@@ -11,6 +11,7 @@ pub struct Config {
     pub public_api_url: String,
     pub admin_base_url: String,
     pub session_ttl_hours: i64,
+    pub order_reservation_minutes: i64,
     pub payment_provider: String,
     pub stripe_secret_key: String,
     pub stripe_webhook_secret: String,
@@ -58,6 +59,9 @@ impl Config {
             session_ttl_hours: env_nonempty("SESSION_TTL_HOURS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(168),
+            order_reservation_minutes: env_nonempty("ORDER_RESERVATION_MINUTES")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
             payment_provider: env_nonempty("PAYMENT_PROVIDER")
                 .unwrap_or_else(|| "sandbox".to_string())
                 .to_lowercase(),
@@ -96,6 +100,7 @@ impl Config {
             public_api_url: "http://127.0.0.1:3000".to_string(),
             admin_base_url: "http://127.0.0.1:8081".to_string(),
             session_ttl_hours: 168,
+            order_reservation_minutes: 60,
             payment_provider: "sandbox".to_string(),
             stripe_secret_key: String::new(),
             stripe_webhook_secret: "whsec_test_secret".to_string(),

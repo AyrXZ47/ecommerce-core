@@ -64,8 +64,13 @@ async fn ensure_indexes(database: &Database) -> AppResult<()> {
     unique(database, PRODUCTS, doc! { "store_id": 1, "slug": 1 }).await?;
     index(database, PRODUCTS, doc! { "store_id": 1, "status": 1 }).await?;
     unique(database, DISCOUNTS, doc! { "store_id": 1, "code": 1 }).await?;
-    unique(database, ORDERS, doc! { "order_number": 1 }).await?;
+    let _ = database
+        .collection::<Document>(ORDERS)
+        .drop_index("order_number_1")
+        .await;
+    unique(database, ORDERS, doc! { "store_id": 1, "order_number": 1 }).await?;
     index(database, ORDERS, doc! { "store_id": 1, "created_at": -1 }).await?;
+    index(database, ORDERS, doc! { "store_id": 1, "status": 1, "expires_at": 1 }).await?;
     unique(database, NEWSLETTER, doc! { "store_id": 1, "email": 1 }).await?;
     index(database, EMAIL_OUTBOX, doc! { "store_id": 1, "created_at": -1 }).await?;
     index(database, SOCIAL_POSTS, doc! { "store_id": 1, "created_at": -1 }).await?;

@@ -113,9 +113,9 @@ Respuesta:
   "order_token": "hex-secreto-para-consultar-el-pedido",
   "subtotal_cents": 189900,
   "discount_cents": 18990,
-  "shipping_cents": 18000,
-  "tax_cents": 26028,
-  "total_cents": 188910,
+  "shipping_cents": 0,
+  "tax_cents": 23574,
+  "total_cents": 170910,
   "currency": "MXN",
   "payment_provider": "sandbox",
   "redirect_url": "http://127.0.0.1:8080/checkout/simulado?order=HP-2026-0001&token=…"
@@ -136,7 +136,7 @@ Resumen público del pedido para la página de éxito / seguimiento:
 {
   "order_number": "HP-2026-0001", "status": "paid", "payment_status": "paid",
   "created_at": "…", "paid_at": "…", "subtotal_cents": 189900, "discount_cents": 18990,
-  "shipping_cents": 18000, "tax_cents": 26028, "total_cents": 188910, "currency": "MXN",
+  "shipping_cents": 0, "tax_cents": 23574, "total_cents": 170910, "currency": "MXN",
   "customer": { "name": "María Pérez", "email": "maria@example.com" },
   "shipping_address": { "line1": "…", "line2": null, "city": "…", "state": "…", "postal_code": "…", "country": "MX", "references": null },
   "shipping_method": { "id": "estandar", "name": "Envío estándar" },
@@ -267,6 +267,7 @@ Si `slug` viene vacío se deriva de `name`. Si `variants` viene vacío se usa `s
 | `PUBLIC_API_URL` | `http://127.0.0.1:3000` | URL pública del backend para construir URLs absolutas de `/media` en Meta |
 | `ADMIN_BASE_URL` | `http://127.0.0.1:8081` | Botón “ver tienda” del admin |
 | `SESSION_TTL_HOURS` | `168` | Duración de sesión admin |
+| `ORDER_RESERVATION_MINUTES` | `60` | Minutos que un pedido pendiente reserva stock (también se pasa a Stripe como `expires_at`, mínimo 30) |
 | `PAYMENT_PROVIDER` | `sandbox` | `sandbox` o `stripe` |
 | `STRIPE_SECRET_KEY` | vacío | Requerido con `PAYMENT_PROVIDER=stripe` |
 | `STRIPE_WEBHOOK_SECRET` | vacío | Firma del webhook |

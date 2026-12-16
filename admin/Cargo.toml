@@ -1,0 +1,18 @@
+[package]
+name = "ecommerce-core-admin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+dioxus = { version = "=0.7.10", features = ["web", "router", "asset", "document"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", features = ["json"] }
+base64 = "0.22"
+wasm-bindgen = "=0.2.127"
+web-sys = { version = "=0.3.104", features = [
+    "Window", "Document", "HtmlInputElement", "File", "FileList", "FileReader",
+    "Element", "Location", "Storage", "HtmlTextAreaElement", "HtmlSelectElement",
+] }
+

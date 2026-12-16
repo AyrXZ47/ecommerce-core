@@ -1,0 +1,9 @@
+[application]
+name = "ecommerce-core-admin"
+
+[web.app]
+title = "ecommerce-core · Admin"
+
+[web.watcher]
+reload_html = true
+watch_path = ["src", "assets"]

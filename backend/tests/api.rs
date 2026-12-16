@@ -873,3 +873,377 @@ async fn admin_crud_productos_media_categorias_descuentos_y_settings() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+// ---------- Pruebas de regresión de auditoría ----------
+
+#[tokio::test]
+async fn iva_incluido_y_agregado() {
+    let (state, router) = setup("ecommerce_test_iva").await;
+    let set_tax = |included: bool| {
+        let state = state.clone();
+        async move {
+            state
+                .db
+                .collection::<Store>(db::STORES)
+                .update_one(
+                    doc! { "id": "store-1" },
+                    doc! { "$set": { "tax_included": included, "tax_rate": 0.16 } },
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    // IVA agregado (tax_included = false): 189900 + 16% = 220284.
+    set_tax(false).await;
+    let body = json!({
+        "customer": { "name": "Cliente IVA", "email": "iva@example.com", "phone": "4921234567" },
+        "shipping_address": { "line1": "Calle 1", "city": "Loreto", "state": "Zacatecas", "postal_code": "98800" },
+        "items": [{ "product_id": "prod-1", "variant_id": "rn", "quantity": 1 }],
+        "shipping_method_id": "local"
+    });
+    let (status, co, _) = call(&router, json_req("POST", "/api/checkout", &body, None)).await;
+    assert_eq!(status, StatusCode::OK, "{co}");
+    assert_eq!(co["subtotal_cents"], 189900);
+    assert_eq!(co["tax_cents"], 30384);
+    assert_eq!(co["total_cents"], 220284);
+
+    // IVA incluido: el total no cambia, solo se desglosa.
+    set_tax(true).await;
+    let (status, co, _) = call(&router, json_req("POST", "/api/checkout", &body, None)).await;
+    assert_eq!(status, StatusCode::OK, "{co}");
+    assert_eq!(co["subtotal_cents"], 189900);
+    assert_eq!(co["tax_cents"], 26193);
+    assert_eq!(co["total_cents"], 189900);
+}
+
+#[tokio::test]
+async fn pedido_pendiente_expira_y_libera_stock() {
+    let (state, router) = setup("ecommerce_test_expira").await;
+    let body = checkout_body("prod-2", None, 1, None);
+    let (status, co, _) = call(&router, json_req("POST", "/api/checkout", &body, None)).await;
+    assert_eq!(status, StatusCode::OK, "{co}");
+    let order_number = co["order_number"].as_str().unwrap().to_string();
+
+    let prod = state
+        .db
+        .collection::<Product>(db::PRODUCTS)
+        .find_one(doc! { "id": "prod-2" })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prod.stock, 0);
+
+    // Forzamos que la reserva ya venció y disparamos la limpieza lazy desde admin.
+    state
+        .db
+        .collection::<Order>(db::ORDERS)
+        .update_one(
+            doc! { "order_number": &order_number },
+            doc! { "$set": { "expires_at": "2020-01-01T00:00:00Z" } },
+        )
+        .await
+        .unwrap();
+    let cookie = login(&router).await;
+    let req = Request::builder()
+        .uri("/api/admin/dashboard")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let prod = state
+        .db
+        .collection::<Product>(db::PRODUCTS)
+        .find_one(doc! { "id": "prod-2" })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prod.stock, 1);
+    let order = state
+        .db
+        .collection::<Order>(db::ORDERS)
+        .find_one(doc! { "order_number": &order_number })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(order.status, "cancelled");
+    assert_eq!(order.payment.status, "expired");
+}
+
+#[tokio::test]
+async fn cancelacion_concurrente_devuelve_stock_una_vez() {
+    use ecommerce_core_backend::services::orders;
+    let (state, router) = setup("ecommerce_test_cancel_concurrente").await;
+    let body = checkout_body("prod-1", Some("rn"), 1, None);
+    let (status, co, _) = call(&router, json_req("POST", "/api/checkout", &body, None)).await;
+    assert_eq!(status, StatusCode::OK, "{co}");
+    let order_number = co["order_number"].as_str().unwrap().to_string();
+    let order = orders::load_order_by_number_for_store(&state, "store-1", &order_number)
+        .await
+        .unwrap()
+        .unwrap();
+    let (a, b) = tokio::join!(
+        orders::cancel_order(&state, &order, None, &[orders::PENDING_PAYMENT]),
+        orders::cancel_order(&state, &order, None, &[orders::PENDING_PAYMENT]),
+    );
+    assert!(a.is_ok(), "{a:?}");
+    assert!(b.is_ok(), "{b:?}");
+    assert_eq!(a.unwrap().status, "cancelled");
+    assert_eq!(b.unwrap().status, "cancelled");
+    let prod = state
+        .db
+        .collection::<Product>(db::PRODUCTS)
+        .find_one(doc! { "id": "prod-1" })
+        .await
+        .unwrap()
+        .unwrap();
+    // Stock inicial 3: la reserva lo bajó a 2 y una sola devolución lo regresa a 3.
+    assert_eq!(prod.variants.iter().find(|v| v.id == "rn").unwrap().stock, 3);
+    assert_eq!(prod.stock, 5);
+}
+
+#[tokio::test]
+async fn webhook_pago_tardio_no_pierde_dinero() {
+    let (state, router) = setup("ecommerce_test_tardio").await;
+    let (status, co, _) = call(
+        &router,
+        json_req("POST", "/api/checkout", &checkout_body("prod-2", None, 1, None), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{co}");
+    let order_number = co["order_number"].as_str().unwrap().to_string();
+    // Vence y se cancela antes de que Stripe confirme el pago.
+    state
+        .db
+        .collection::<Order>(db::ORDERS)
+        .update_one(
+            doc! { "order_number": &order_number },
+            doc! { "$set": { "expires_at": "2020-01-01T00:00:00Z" } },
+        )
+        .await
+        .unwrap();
+    let cookie = login(&router).await;
+    let req = Request::builder()
+        .uri("/api/admin/orders")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (_, _, _) = call(&router, req).await;
+    let order = state
+        .db
+        .collection::<Order>(db::ORDERS)
+        .find_one(doc! { "order_number": &order_number })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(order.status, "cancelled");
+
+    let payload = serde_json::to_vec(&json!({
+        "id": "evt_late",
+        "type": "checkout.session.completed",
+        "data": { "object": {
+            "id": "cs_late",
+            "payment_status": "paid",
+            "payment_intent": "pi_late",
+            "metadata": { "order_id": order.id }
+        }}
+    }))
+    .unwrap();
+    let sig = sign_stripe(&payload, chrono::Utc::now().timestamp(), "whsec_test_secret");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/webhooks/stripe")
+        .header("stripe-signature", sig)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload))
+        .unwrap();
+    let (status, resp, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+
+    let order = state
+        .db
+        .collection::<Order>(db::ORDERS)
+        .find_one(doc! { "id": &order.id })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(order.payment.status, "paid");
+    assert_eq!(order.status, "cancelled");
+    assert!(order.admin_note.unwrap_or_default().contains("Pago recibido"));
+    // El stock no se devolvió dos veces: sigue en 1.
+    let prod = state
+        .db
+        .collection::<Product>(db::PRODUCTS)
+        .find_one(doc! { "id": "prod-2" })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prod.stock, 1);
+}
+
+#[tokio::test]
+async fn usage_limit_atomico_y_se_libera_al_cancelar() {
+    let (_state, router) = setup("ecommerce_test_usage_limit").await;
+    let cookie = login(&router).await;
+    let (status, disc, _) = call(
+        &router,
+        json_req(
+            "POST",
+            "/api/admin/discounts",
+            &json!({"code":"UNICO","kind":"percent","value":10,"min_subtotal_cents":null,"active":true,"expires_at":null,"usage_limit":1}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{disc}");
+
+    let body = checkout_body("prod-1", Some("rn"), 1, Some("UNICO"));
+    let (status, first, _) = call(&router, json_req("POST", "/api/checkout", &body, None)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, err, _) = call(&router, json_req("POST", "/api/checkout", &body, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err["error"].as_str().unwrap_or("").contains("límite"));
+
+    // Cancelar el primer pedido libera el uso del código y el stock.
+    let (_, orders, _) = call(
+        &router,
+        Request::builder().uri("/api/admin/orders").header(header::COOKIE, &cookie).body(Body::empty()).unwrap(),
+    )
+    .await;
+    let order_id = orders["items"][0]["id"].as_str().unwrap().to_string();
+    let (status, cancelled, _) = call(
+        &router,
+        json_req("PATCH", &format!("/api/admin/orders/{order_id}"), &json!({"status":"cancelled"}), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    let (status, _third, _) = call(&router, json_req("POST", "/api/checkout", &body, None)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cambio_password_revoca_otras_sesiones_y_logout_invalido_limpia_cookie() {
+    let (_state, router) = setup("ecommerce_test_sesiones").await;
+    let cookie1 = login(&router).await;
+    let cookie2 = login(&router).await;
+    let (status, _, _) = call(
+        &router,
+        json_req(
+            "POST",
+            "/api/admin/change-password",
+            &json!({"current_password": ADMIN_PASS, "new_password": "otra-clave-123"}),
+            Some(&cookie1),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let req = Request::builder().uri("/api/admin/me").header(header::COOKIE, &cookie2).body(Body::empty()).unwrap();
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let req = Request::builder().uri("/api/admin/me").header(header::COOKIE, &cookie1).body(Body::empty()).unwrap();
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Logout con cookie inexistente responde ok y manda borrarla.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/admin/logout")
+        .header(header::COOKIE, "ec_session=token_muerto")
+        .body(Body::empty())
+        .unwrap();
+    let (status, ok, headers) = call(&router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ok["ok"], true);
+    assert!(headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
+}
+
+#[tokio::test]
+async fn settings_rechaza_webhook_ssrf_y_valida_variantes() {
+    let (_state, router) = setup("ecommerce_test_ssrf").await;
+    let cookie = login(&router).await;
+    for bad in [
+        "http://example.com/hook",
+        "https://127.0.0.1/hook",
+        "https://169.254.169.254/latest/meta-data",
+        "https://localhost/hook",
+        "https://10.0.0.5/hook",
+        "https://[::1]/hook",
+        "https://user:pass@example.com/hook",
+    ] {
+        let (status, err, _) = call(
+            &router,
+            json_req(
+                "PUT",
+                "/api/admin/settings",
+                &json!({"social_settings":{"webhook_url": bad, "auto_share_on_publish": true}}),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} -> {err}");
+    }
+    let (status, settings, _) = call(
+        &router,
+        json_req(
+            "PUT",
+            "/api/admin/settings",
+            &json!({"social_settings":{"webhook_url":"https://hooks.example.com/abc","auto_share_on_publish":true}}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["social_settings"]["webhook_url"], "https://hooks.example.com/abc");
+
+    // Precio de variante absurdo se rechaza.
+    let mut input = json!({
+        "name": "Producto raro", "slug": "producto-raro", "description": "x",
+        "price_cents": 10000, "stock": 1, "status": "draft",
+        "variants": [{"id": "v1", "name": "V1", "price_cents": 9223372036854775807i64, "stock": 1}]
+    });
+    let (status, _, _) = call(&router, json_req("POST", "/api/admin/products", &input, Some(&cookie))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    input["variants"][0]["price_cents"] = json!(null);
+    let (status, created, _) = call(&router, json_req("POST", "/api/admin/products", &input, Some(&cookie))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+}
+
+#[tokio::test]
+async fn numeros_de_pedido_no_chocan_entre_tiendas() {
+    let (state, router) = setup("ecommerce_test_folios").await;
+    let mut other = test_store();
+    other.id = "store-2".to_string();
+    other.slug = "otra-tienda".to_string();
+    other.name = "Homerito's Pingos Otro".to_string();
+    state.db.collection::<Store>(db::STORES).insert_one(&other).await.unwrap();
+    let mut other_product = test_product("prod-otro", "producto-otro", 5, false);
+    other_product.store_id = "store-2".to_string();
+    other_product.name = "Producto otro".to_string();
+    state.db.collection::<Product>(db::PRODUCTS).insert_one(&other_product).await.unwrap();
+
+    let (status, co1, _) = call(
+        &router,
+        json_req("POST", "/api/checkout", &checkout_body("prod-2", None, 1, None), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{co1}");
+    let body2 = json!({
+        "customer": { "name": "Cliente Dos", "email": "dos@example.com", "phone": "4921234567" },
+        "shipping_address": { "line1": "Calle 2", "city": "Loreto", "state": "Zacatecas", "postal_code": "98800" },
+        "items": [{ "product_id": "prod-otro", "quantity": 1 }],
+        "shipping_method_id": "local"
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/checkout")
+        .header("x-store", "otra-tienda")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&body2).unwrap()))
+        .unwrap();
+    let (status, co2, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::OK, "{co2}");
+    // Mismo folio legible en tiendas distintas; el aislamiento es por tienda.
+    assert_eq!(co1["order_number"], co2["order_number"]);
+}

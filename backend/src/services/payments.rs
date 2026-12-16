@@ -53,7 +53,7 @@ pub fn verify_stripe_signature(
         }
     }
     let Some(t) = timestamp else { return false };
-    if (now_unix - t).abs() > tolerance_secs {
+    if t.abs_diff(now_unix) > tolerance_secs as u64 {
         return false;
     }
     if signatures.is_empty() {
@@ -99,7 +99,11 @@ pub async fn create_stripe_checkout(
         config.storefront_base_url, order.order_number
     );
     let product_name = format!("Pedido {} · {}", order.order_number, store.name);
+    let expires_minutes = config.order_reservation_minutes.clamp(30, 1440);
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(expires_minutes)).timestamp();
     let mut params: Vec<(String, String)> = vec![
+        ("client_reference_id".into(), order.id.clone()),
+        ("expires_at".into(), expires_at.to_string()),
         ("mode".into(), "payment".into()),
         ("success_url".into(), success_url),
         ("cancel_url".into(), cancel_url),

@@ -1,3 +1,4 @@
+use futures::TryStreamExt;
 use mongodb::bson::doc;
 use mongodb::options::ReturnDocument;
 
@@ -41,7 +42,7 @@ fn validate_customer(customer: &OrderCustomer) -> AppResult<OrderCustomer> {
         return Err(AppError::InvalidData("Escribe el nombre de quien recibe.".to_string()));
     }
     let email = normalize_email(&customer.email)?;
-    let phone = customer.phone.trim().to_string();
+    let phone = customer.phone.trim().chars().take(30).collect::<String>();
     if phone.chars().filter(|c| c.is_ascii_digit()).count() < 10 {
         return Err(AppError::InvalidData(
             "Escribe un teléfono de contacto a 10 dígitos.".to_string(),
@@ -75,22 +76,20 @@ fn validate_address(address: &ShippingAddress) -> AppResult<ShippingAddress> {
     if country.len() > 2 {
         return Err(AppError::InvalidData("El país debe ser de dos letras (MX).".to_string()));
     }
+    let opt_text = |value: &Option<String>, max: usize| -> Option<String> {
+        value
+            .as_ref()
+            .map(|s| s.trim().chars().take(max).collect::<String>())
+            .filter(|s| !s.is_empty())
+    };
     Ok(ShippingAddress {
         line1,
-        line2: address
-            .line2
-            .as_ref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        line2: opt_text(&address.line2, 200),
         city,
         state: state_name,
         postal_code,
         country,
-        references: address
-            .references
-            .as_ref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        references: opt_text(&address.references, 300),
     })
 }
 
@@ -147,12 +146,13 @@ fn merge_items(items: &[CheckoutItemInput]) -> AppResult<Vec<CheckoutItemInput>>
     }
     let mut merged: Vec<CheckoutItemInput> = Vec::new();
     for item in items {
-        if item.product_id.trim().is_empty() || item.quantity < 1 || item.quantity > 99 {
+        let product_id = item.product_id.trim().to_string();
+        if product_id.is_empty() || item.quantity < 1 || item.quantity > 99 {
             return Err(AppError::InvalidData("Revisa las cantidades del carrito.".to_string()));
         }
         let variant = item.variant_id.as_ref().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         if let Some(existing) = merged.iter_mut().find(|m| {
-            m.product_id == item.product_id
+            m.product_id == product_id
                 && m.variant_id.as_deref().unwrap_or("") == variant.as_deref().unwrap_or("")
         }) {
             existing.quantity += item.quantity;
@@ -161,7 +161,7 @@ fn merge_items(items: &[CheckoutItemInput]) -> AppResult<Vec<CheckoutItemInput>>
             }
         } else {
             merged.push(CheckoutItemInput {
-                product_id: item.product_id.trim().to_string(),
+                product_id,
                 variant_id: variant,
                 quantity: item.quantity,
             });
@@ -228,9 +228,45 @@ async fn restore_order_stock(state: &AppState, order: &Order) -> AppResult<()> {
     Ok(())
 }
 
+async fn release_discount_usage(state: &AppState, store_id: &str, code: &str) {
+    let _ = state
+        .db
+        .collection::<Discount>(db::DISCOUNTS)
+        .update_one(
+            doc! { "store_id": store_id, "code": code, "used_count": { "$gt": 0 } },
+            doc! { "$inc": { "used_count": -1i64 } },
+        )
+        .await;
+}
+
+/// Expira pedidos pendientes cuya reserva ya venció (lazy, sin job externo).
+pub async fn expire_stale_orders(state: &AppState, store_id: &str) -> AppResult<()> {
+    let now = db::now_iso();
+    let stale: Vec<Order> = state
+        .db
+        .collection::<Order>(db::ORDERS)
+        .find(doc! {
+            "store_id": store_id,
+            "status": PENDING_PAYMENT,
+            "expires_at": { "$ne": null, "$lte": &now }
+        })
+        .await
+        .map_err(db_error)?
+        .try_collect()
+        .await
+        .map_err(db_error)?;
+    for order in stale {
+        if let Err(err) = expire_pending_order(state, &order.id).await {
+            eprintln!("[orders] no se pudo expirar {}: {err}", order.order_number);
+        }
+    }
+    Ok(())
+}
+
 /// Crea el pedido, reserva stock y abre la sesión de pago (Stripe o sandbox).
 pub async fn create_order(state: &AppState, store: &Store, input: CheckoutInput) -> AppResult<CheckoutResponse> {
     let provider = payments::active_provider(&state.config)?;
+    expire_stale_orders(state, &store.id).await?;
     let customer = validate_customer(&input.customer)?;
     let shipping_address = validate_address(&input.shipping_address)?;
     let merged_items = merge_items(&input.items)?;
@@ -301,7 +337,7 @@ pub async fn create_order(state: &AppState, store: &Store, input: CheckoutInput)
 
     let mut discount_cents: i64 = 0;
     let mut discount_code: Option<String> = None;
-    let mut discount_id: Option<String> = None;
+    let mut discount_claimed = false;
     if let Some(code) = input.discount_code.as_ref().map(|c| c.trim()).filter(|c| !c.is_empty()) {
         let normalized = code.to_uppercase();
         let discount = state
@@ -312,8 +348,32 @@ pub async fn create_order(state: &AppState, store: &Store, input: CheckoutInput)
             .map_err(db_error)?
             .ok_or_else(|| AppError::InvalidData("El código de descuento no es válido.".to_string()))?;
         discount_cents = compute_discount(&discount, subtotal_cents)?;
+        let filter = if discount.usage_limit.is_some() {
+            doc! {
+                "id": &discount.id,
+                "store_id": &store.id,
+                "$or": [
+                    { "usage_limit": null },
+                    { "$expr": { "$lt": ["$used_count", "$usage_limit"] } }
+                ]
+            }
+        } else {
+            doc! { "id": &discount.id, "store_id": &store.id }
+        };
+        let claimed = state
+            .db
+            .collection::<Discount>(db::DISCOUNTS)
+            .find_one_and_update(filter, doc! { "$inc": { "used_count": 1i64 } })
+            .return_document(ReturnDocument::After)
+            .await
+            .map_err(db_error)?;
+        if claimed.is_none() {
+            return Err(AppError::InvalidData(
+                "El código de descuento ya alcanzó su límite de usos.".to_string(),
+            ));
+        }
+        discount_claimed = true;
         discount_code = Some(discount.code.clone());
-        discount_id = Some(discount.id.clone());
     }
 
     let method = store
@@ -327,19 +387,26 @@ pub async fn create_order(state: &AppState, store: &Store, input: CheckoutInput)
         .unwrap_or(false);
     let shipping_cents = if free { 0 } else { method.price_cents.max(0) };
 
-    let total_cents = subtotal_cents
+    let base_cents = subtotal_cents
         .saturating_sub(discount_cents)
         .saturating_add(shipping_cents);
-    let tax_cents = if store.tax_included && store.tax_rate > 0.0 {
-        ((total_cents as f64) * store.tax_rate / (1.0 + store.tax_rate)).round() as i64
+    let (total_cents, tax_cents) = if store.tax_included && store.tax_rate > 0.0 {
+        let tax = ((base_cents as f64) * store.tax_rate / (1.0 + store.tax_rate)).round() as i64;
+        (base_cents, tax)
+    } else if store.tax_rate > 0.0 {
+        let tax = ((base_cents as f64) * store.tax_rate).round() as i64;
+        (base_cents.saturating_add(tax), tax)
     } else {
-        0
+        (base_cents, 0)
     };
 
     let order_id = db::new_id();
     let order_number = db::next_order_number(&state.db, store).await?;
     let order_token = crate::auth::new_token("ot");
     let now = db::now_iso();
+    let expires_at = (chrono::Utc::now()
+        + chrono::Duration::minutes(state.config.order_reservation_minutes.max(1)))
+    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     // Reserva atómica de stock; si una línea falla, se devuelve lo ya reservado.
     for (idx, (product, variant_id, qty)) in reserved.iter().enumerate() {
@@ -359,6 +426,11 @@ pub async fn create_order(state: &AppState, store: &Store, input: CheckoutInput)
                 };
                 let _ = restore_stock(state, &store.id, &item).await;
             }
+            if discount_claimed {
+                if let Some(code) = &discount_code {
+                    release_discount_usage(state, &store.id, code).await;
+                }
+            }
             return Err(err);
         }
     }
@@ -373,7 +445,7 @@ pub async fn create_order(state: &AppState, store: &Store, input: CheckoutInput)
         items: order_items,
         subtotal_cents,
         discount_cents,
-        discount_code,
+        discount_code: discount_code.clone(),
         shipping_cents,
         tax_cents,
         total_cents,
@@ -395,27 +467,25 @@ pub async fn create_order(state: &AppState, store: &Store, input: CheckoutInput)
         customer_note: input
             .customer_note
             .as_ref()
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim().chars().take(1000).collect::<String>())
             .filter(|s| !s.is_empty()),
         admin_note: None,
         created_at: now.clone(),
         updated_at: now,
         paid_at: None,
+        expires_at: Some(expires_at),
         stock_reserved: true,
         stock_restored: false,
     };
 
     if let Err(err) = state.db.collection::<Order>(db::ORDERS).insert_one(&order).await {
         let _ = restore_order_stock(state, &order).await;
+        if discount_claimed {
+            if let Some(code) = &discount_code {
+                release_discount_usage(state, &store.id, code).await;
+            }
+        }
         return Err(db_error(err));
-    }
-
-    if let Some(discount_id) = discount_id {
-        let _ = state
-            .db
-            .collection::<Discount>(db::DISCOUNTS)
-            .update_one(doc! { "id": &discount_id, "store_id": &store.id }, doc! { "$inc": { "used_count": 1i64 } })
-            .await;
     }
 
     let redirect_url = match provider.as_str() {
@@ -437,7 +507,7 @@ pub async fn create_order(state: &AppState, store: &Store, input: CheckoutInput)
                 session.url
             }
             Err(err) => {
-                cancel_order(state, &order, Some("failed"), true).await?;
+                cancel_order(state, &order, Some("failed"), &[PENDING_PAYMENT]).await?;
                 return Err(err);
             }
         },
@@ -511,16 +581,82 @@ pub async fn mark_order_paid(
     Ok(order)
 }
 
-/// Cancela un pedido, devuelve stock una sola vez y ajusta el estado de pago.
+/// Marca pagado un pedido que llegó tarde (cancelado/vencido) sin devolver stock
+/// dos veces; deja nota para que el admin decida reembolso o reenvío.
+pub async fn mark_late_payment(
+    state: &AppState,
+    order_id: &str,
+    stripe_session_id: Option<&str>,
+    stripe_payment_intent: Option<&str>,
+) -> AppResult<()> {
+    let coll = state.db.collection::<Order>(db::ORDERS);
+    let Some(order) = coll.find_one(doc! { "id": order_id }).await.map_err(db_error)? else {
+        return Ok(());
+    };
+    if order.payment.status == "paid" {
+        return Ok(());
+    }
+    let now = db::now_iso();
+    let note = match order.admin_note.as_deref().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        Some(prev) => format!(
+            "{prev}\n[{now}] Pago recibido después de cancelar/expirar el pedido; revisa reembolso o reenvío."
+        ),
+        None => format!(
+            "[{now}] Pago recibido después de cancelar/expirar el pedido; revisa reembolso o reenvío."
+        ),
+    };
+    let mut set_doc = doc! {
+        "payment.status": "paid",
+        "payment.paid_at": &now,
+        "paid_at": &now,
+        "admin_note": note,
+        "updated_at": &now,
+    };
+    if let Some(sid) = stripe_session_id {
+        set_doc.insert("payment.stripe_session_id", sid);
+    }
+    if let Some(pi) = stripe_payment_intent {
+        set_doc.insert("payment.stripe_payment_intent", pi);
+    }
+    coll.update_one(
+        doc! { "id": order_id, "store_id": &order.store_id, "payment.status": { "$ne": "paid" } },
+        doc! { "$set": set_doc },
+    )
+    .await
+    .map_err(db_error)?;
+    let store = load_store_by_id(state, &order.store_id).await?;
+    let owner_to = if !state.config.notify_email.is_empty() {
+        state.config.notify_email.clone()
+    } else {
+        store.email.clone()
+    };
+    if !owner_to.is_empty() {
+        let html = email::owner_notification_html(&store, &order, &state.config.admin_base_url);
+        let subject = format!("Pago tardío {} · {}", order.order_number, store.name);
+        let _ = email::enqueue_and_send(
+            state,
+            &store,
+            "owner_late_payment",
+            &owner_to,
+            &subject,
+            &html,
+            Some(&order.id),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Cancela un pedido de forma atómica: reclama la transición y devuelve stock
+/// exactamente una vez. Si el pedido ya estaba cancelado devuelve el actual.
 pub async fn cancel_order(
     state: &AppState,
     order: &Order,
     payment_status: Option<&str>,
-    restore: bool,
+    allowed_statuses: &[&str],
 ) -> AppResult<Order> {
-    if restore && order.stock_reserved && !order.stock_restored {
-        restore_order_stock(state, order).await?;
-    }
+    let coll = state.db.collection::<Order>(db::ORDERS);
+    let statuses: Vec<String> = allowed_statuses.iter().map(|s| s.to_string()).collect();
     let now = db::now_iso();
     let mut set_doc = doc! {
         "status": CANCELLED,
@@ -530,20 +666,40 @@ pub async fn cancel_order(
     if let Some(ps) = payment_status {
         set_doc.insert("payment.status", ps);
     }
-    state
-        .db
-        .collection::<Order>(db::ORDERS)
-        .update_one(doc! { "id": &order.id, "store_id": &order.store_id }, doc! { "$set": set_doc })
+    let updated = coll
+        .find_one_and_update(
+            doc! {
+                "id": &order.id,
+                "store_id": &order.store_id,
+                "status": { "$in": statuses },
+                "stock_reserved": true,
+                "stock_restored": false
+            },
+            doc! { "$set": set_doc },
+        )
+        .return_document(ReturnDocument::After)
         .await
         .map_err(db_error)?;
-    let mut updated = order.clone();
-    updated.status = CANCELLED.to_string();
-    updated.stock_restored = true;
-    updated.updated_at = now;
-    if let Some(ps) = payment_status {
-        updated.payment.status = ps.to_string();
+    if let Some(updated) = updated {
+        if let Err(err) = restore_order_stock(state, &updated).await {
+            eprintln!("[stock] error restaurando pedido {}: {err}", updated.order_number);
+        }
+        if let Some(code) = &updated.discount_code {
+            release_discount_usage(state, &order.store_id, code).await;
+        }
+        return Ok(updated);
     }
-    Ok(updated)
+    let current = coll
+        .find_one(doc! { "id": &order.id, "store_id": &order.store_id })
+        .await
+        .map_err(db_error)?;
+    match current {
+        Some(current) if current.status == CANCELLED => Ok(current),
+        Some(_) => Err(AppError::Conflict(
+            "El pedido cambió de estado; recarga e intenta de nuevo.".to_string(),
+        )),
+        None => Err(AppError::NotFound),
+    }
 }
 
 pub async fn expire_pending_order(state: &AppState, order_id: &str) -> AppResult<()> {
@@ -552,7 +708,7 @@ pub async fn expire_pending_order(state: &AppState, order_id: &str) -> AppResult
         return Ok(());
     };
     if order.status == PENDING_PAYMENT {
-        cancel_order(state, &order, Some("expired"), true).await?;
+        cancel_order(state, &order, Some("expired"), &[PENDING_PAYMENT]).await?;
     }
     Ok(())
 }

@@ -7,7 +7,7 @@ use futures::TryStreamExt;
 use mongodb::bson::{doc, Regex};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{normalize_email, TenantStore};
+use crate::auth::{client_key, constant_time_eq, normalize_email, TenantStore};
 use crate::db;
 use crate::error::{db_error, AppError, AppResult};
 use crate::models::{
@@ -196,8 +196,13 @@ pub async fn get_product(
 pub async fn validate_discount(
     State(state): State<AppState>,
     TenantStore(store): TenantStore,
+    headers: HeaderMap,
     Json(input): Json<DiscountValidateInput>,
 ) -> AppResult<Json<DiscountValidateResponse>> {
+    let key = format!("discount:{}:{}", store.id, client_key(&headers));
+    if !state.action_limiter.allow(&key, 60, 60) {
+        return Err(AppError::TooManyRequests);
+    }
     let code = input.code.trim().to_uppercase();
     if input.subtotal_cents < 0 {
         return Err(AppError::InvalidData("Subtotal inválido.".to_string()));
@@ -235,8 +240,13 @@ pub async fn validate_discount(
 pub async fn checkout(
     State(state): State<AppState>,
     TenantStore(store): TenantStore,
+    headers: HeaderMap,
     Json(input): Json<CheckoutInput>,
 ) -> AppResult<Json<CheckoutResponse>> {
+    let key = format!("checkout:{}:{}", store.id, client_key(&headers));
+    if !state.action_limiter.allow(&key, 20, 600) {
+        return Err(AppError::TooManyRequests);
+    }
     let response = orders::create_order(&state, &store, input).await?;
     Ok(Json(response))
 }
@@ -244,13 +254,18 @@ pub async fn checkout(
 pub async fn pay_sandbox(
     State(state): State<AppState>,
     TenantStore(store): TenantStore,
+    headers: HeaderMap,
     Path(order_number): Path<String>,
     Json(input): Json<PaySandboxInput>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let key = format!("pay:{}:{}", store.id, client_key(&headers));
+    if !state.action_limiter.allow(&key, 40, 600) {
+        return Err(AppError::TooManyRequests);
+    }
     let order = orders::load_order_by_number_for_store(&state, &store.id, &order_number)
         .await?
         .ok_or(AppError::NotFound)?;
-    if input.token.trim().is_empty() || input.token != order.order_token {
+    if input.token.trim().is_empty() || !constant_time_eq(input.token.trim(), &order.order_token) {
         return Err(AppError::Unauthorized);
     }
     if order.payment.provider != "sandbox" {
@@ -273,14 +288,19 @@ pub async fn pay_sandbox(
 pub async fn get_public_order(
     State(state): State<AppState>,
     TenantStore(store): TenantStore,
+    headers: HeaderMap,
     Path(order_number): Path<String>,
     Query(query): Query<OrderQuery>,
 ) -> AppResult<Json<PublicOrder>> {
+    let key = format!("order:{}:{}", store.id, client_key(&headers));
+    if !state.action_limiter.allow(&key, 60, 60) {
+        return Err(AppError::TooManyRequests);
+    }
     let order = orders::load_order_by_number_for_store(&state, &store.id, &order_number)
         .await?
         .ok_or(AppError::NotFound)?;
     let token = query.token.unwrap_or_default();
-    if token.is_empty() || token != order.order_token {
+    if token.is_empty() || !constant_time_eq(token.trim(), &order.order_token) {
         return Err(AppError::NotFound);
     }
     Ok(Json(PublicOrder::from(&order)))
@@ -289,8 +309,13 @@ pub async fn get_public_order(
 pub async fn track_order(
     State(state): State<AppState>,
     TenantStore(store): TenantStore,
+    headers: HeaderMap,
     Json(input): Json<TrackInput>,
 ) -> AppResult<Json<PublicOrder>> {
+    let key = format!("track:{}:{}", store.id, client_key(&headers));
+    if !state.action_limiter.allow(&key, 30, 600) {
+        return Err(AppError::TooManyRequests);
+    }
     let email = normalize_email(&input.email)?;
     let order = orders::load_order_by_number_for_store(&state, &store.id, input.order_number.trim())
         .await?
@@ -304,8 +329,13 @@ pub async fn track_order(
 pub async fn newsletter(
     State(state): State<AppState>,
     TenantStore(store): TenantStore,
+    headers: HeaderMap,
     Json(input): Json<NewsletterInput>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let key = format!("newsletter:{}:{}", store.id, client_key(&headers));
+    if !state.action_limiter.allow(&key, 20, 600) {
+        return Err(AppError::TooManyRequests);
+    }
     let email = normalize_email(&input.email)?;
     let subscriber = NewsletterSubscriber {
         id: db::new_id(),
