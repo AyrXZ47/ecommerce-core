@@ -5,6 +5,15 @@ de administración en **Dioxus**. Un solo backend multi-tienda alimenta el
 frontend a medida de cada cliente (por ejemplo
 [`homeritos-pingos`](https://github.com/AyrXZ47/homeritos-pingos)).
 
+## Vista del panel admin
+
+| Login | Dashboard |
+| --- | --- |
+| ![Login del panel admin](docs/screenshots/admin-login.png) | ![Dashboard del panel admin](docs/screenshots/admin-dashboard.png) |
+
+![Catálogo de productos en el panel admin](docs/screenshots/admin-products.png)
+
+
 ## Qué incluye
 
 - Catálogo: productos, variantes, categorías, stock, destacados, búsqueda y filtros.
