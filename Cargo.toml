@@ -1,0 +1,19 @@
+[workspace]
+members = ["backend", "admin"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Yovick RZ <66042604+AyrXZ47@users.noreply.github.com>"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+strip = true

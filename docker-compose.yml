@@ -1,0 +1,47 @@
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      MONGODB_URI: mongodb://mongo:27017
+      MONGODB_DB: ${MONGODB_DB:-ecommerce_core}
+      BIND_ADDR: 0.0.0.0:3000
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://127.0.0.1:8080,http://127.0.0.1:8081}
+      DEFAULT_STORE_SLUG: ${DEFAULT_STORE_SLUG:-homeritos-pingos}
+      STOREFRONT_BASE_URL: ${STOREFRONT_BASE_URL:-http://127.0.0.1:8080}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://127.0.0.1:3000}
+      ADMIN_BASE_URL: ${ADMIN_BASE_URL:-http://127.0.0.1:8081}
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-sandbox}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_CURRENCY: ${STRIPE_CURRENCY:-mxn}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-Homerito's Pingos <hola@ejemplo.mx>}
+      NOTIFY_EMAIL: ${NOTIFY_EMAIL:-}
+      META_PAGE_ID: ${META_PAGE_ID:-}
+      META_PAGE_ACCESS_TOKEN: ${META_PAGE_ACCESS_TOKEN:-}
+      INSTAGRAM_BUSINESS_ID: ${INSTAGRAM_BUSINESS_ID:-}
+      META_GRAPH_VERSION: ${META_GRAPH_VERSION:-v27.0}
+      SOCIAL_WEBHOOK_URL: ${SOCIAL_WEBHOOK_URL:-}
+      SOCIAL_WEBHOOK_SECRET: ${SOCIAL_WEBHOOK_SECRET:-}
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+volumes:
+  mongo-data:

@@ -11,7 +11,6 @@ Thumbs.db
 # --- Rust (Tauri/CLI) ---
 /target/
 **/*.rs.bk
-Cargo.lock
 
 # --- Python ---
 __pycache__/
@@ -84,3 +83,6 @@ id_ecdsa
 credentials
 secrets/
 *.secret
+
+# Lockfiles de aplicaciones (reproducibilidad de builds)
+!Cargo.lock
