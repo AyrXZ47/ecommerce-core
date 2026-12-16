@@ -47,9 +47,15 @@ Para crear una tienda nueva:
 ## 2. Panel admin y frontend
 
 ```sh
-cd admin && dx build --platform web --release   # genera admin/dist/
-cd ../homeritos-pingos && dx build --platform web --release  # genera dist/
+# El build release de dx usa wasm-bindgen y wasm-opt (binaryen):
+# en NixOS: nix shell nixpkgs#binaryen nixpkgs#lld
+cd admin && dx build --platform web --release
+cd ../homeritos-pingos && dx build --platform web --release
 ```
+
+Dioxus 0.7 deja el bundle en `target/dx/<app>/release/web/public/` (no en
+`dist/`). En desarrollo `dx serve --platform web --addr 127.0.0.1 --port 8081`
+funciona sin wasm-opt.
 
 Ambos se pueden publicar en Cloudflare Pages, Netlify, Railway (static) o
 Nginx. El WASM lleva compilada la URL de la API: define `API_BASE` al hacer
