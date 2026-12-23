@@ -1,5 +1,13 @@
 # ecommerce-core
 
+> [!IMPORTANT]
+> **Integrado en PIGNUS V2.** Este núcleo de comercio fue absorbido como módulo
+> `comercio` dentro de `AyrXZ47/PIGNUS` (backend único PIGNUS V2): la tienda
+> pública conserva estas rutas y el panel admin vive ahora en el panel de PIGNUS
+> bajo la sesión de empresa (`/api/comercio/admin/...`). Este repositorio queda
+> como referencia histórica/licencia Apache 2.0 del núcleo original.
+
+
 Núcleo reutilizable de e-commerce hecho en **Rust + Axum + MongoDB** con panel
 de administración en **Dioxus**. Un solo backend multi-tienda alimenta el
 frontend a medida de cada cliente (por ejemplo
@@ -74,3 +82,8 @@ cd admin && cargo check --target wasm32-unknown-unknown
 Las pruebas de integración levantan Mongo local en una base `ecommerce_test_*`
 y la borran al terminar. Ver `docs/API.md` para el contrato completo y
 `docs/DEPLOY.md` para variables de entorno.
+
+
+## Licencia
+
+Todo el repositorio se distribuye bajo **Apache License 2.0** — ver [`LICENSE`](LICENSE).
